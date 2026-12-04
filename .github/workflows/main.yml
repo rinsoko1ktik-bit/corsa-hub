@@ -1,0 +1,519 @@
+name: build
+# Corsa Hub - self-contained build for Assetto Corsa (PS4) mods. Writes every source file (PS4 installer
+# app + GoldHEN plugin built on the OFFICIAL GoldHEN_Plugins_SDK hook macros - no manual offsets needed),
+# then builds the PS4 PKG and the PRX. An optional mods/ folder in the repo (cars/ and tracks/ subfolders)
+# is bundled into the PKG automatically.
+on: [push, workflow_dispatch]
+jobs:
+  generate:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Write sources
+        run: |
+          set -e
+          mkdir -p app/src app/assets plugin tools docs
+          cat > app/src/main.c <<'CORSA_EOF'
+          // Corsa Hub installer (PS4, OpenOrbis+SDL2) for Assetto Corsa. Menu: Information / Install Corsa Hub.
+          #include <SDL2/SDL.h>
+          #include <math.h>
+          #include <string.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <dirent.h>
+          #include <sys/stat.h>
+          #include "font.h"
+          #include "logo.h"
+          #define W 1920
+          #define H 1080
+          #define BTN_X 0
+          #define BTN_O 1
+          enum { MENU, INFO, DONE };
+          static SDL_Renderer *R; static SDL_Texture *ftex; static SDL_AudioDeviceID sfx; static Uint8 *wv[2]; static Uint32 wl[2];
+          static int scr = MENU, sel = 0, copied = 0, installing = 0, run = 1; static char status[200], cur[80]; static float t0, sw = 0;
+          static SDL_Texture *ltex;
+          static void logo_init(void) {
+            SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, LOGO_W, LOGO_H, 32, SDL_PIXELFORMAT_RGBA32);
+            if (!s) return; memcpy(s->pixels, LOGO, LOGO_W * LOGO_H * 4);
+            ltex = SDL_CreateTextureFromSurface(R, s); if (ltex) SDL_SetTextureBlendMode(ltex, SDL_BLENDMODE_BLEND); SDL_FreeSurface(s); }
+          static float now(void) { return SDL_GetTicks() / 1000.0f - t0; }
+          static void font_init(void) {
+            SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, FONT_W, FONT_H, 32, SDL_PIXELFORMAT_RGBA32);
+            Uint32 *p = s->pixels; for (int i = 0; i < FONT_W * FONT_H; i++) p[i] = 0x00FFFFFFu | ((Uint32)FONT[i] << 24);
+            ftex = SDL_CreateTextureFromSurface(R, s); SDL_SetTextureBlendMode(ftex, SDL_BLENDMODE_BLEND); SDL_FreeSurface(s); }
+          static void text(int x, int y, int sc, int r, int g, int b, int a, const char *s) {
+            SDL_SetTextureColorMod(ftex, r, g, b); SDL_SetTextureAlphaMod(ftex, a);
+            for (; *s; s++) { int c = *s - 32; if (c < 0 || c > 95) c = 0; SDL_Rect q = {(c % 16) * 8, (c / 16) * 16, 8, 16}, d = {x, y, 8 * sc, 16 * sc}; SDL_RenderCopy(R, ftex, &q, &d); x += 8 * sc; } }
+          static void rect(int x, int y, int w, int h, int r, int g, int b, int a) { SDL_SetRenderDrawColor(R, r, g, b, a); SDL_Rect q = {x, y, w, h}; SDL_RenderFillRect(R, &q); }
+          static void snd(int i) { if (sfx && wv[i]) { SDL_ClearQueuedAudio(sfx); SDL_QueueAudio(sfx, wv[i], wl[i]); } }
+          static void draw(void) {
+            float t = now(); SDL_SetRenderDrawColor(R, 14, 5, 6, 255); SDL_RenderClear(R);
+            for (int i = 0; i < 4; i++) { int cx = (int)(W * (0.2f + 0.2f * i) + sinf(t * 0.2f + i) * 120), cy = (int)(H * 0.5f + cosf(t * 0.15f + i * 2) * 200);
+              for (int r = 380; r > 0; r -= 40) rect(cx - r, cy - r / 2, r * 2, r, 130 + i * 22, 30 + i * 8, 20, 6); }
+            for (int i = 0; i < 240; i++) { int l = 1 + i % 3, x = (i * 977) % W, y = (int)(i * 613 + t * 12 * l) % H, c = 90 + l * 50 + (int)(40 * sinf(t * 2 + i)); SDL_SetRenderDrawColor(R, 255, c > 255 ? 255 : c, 140, 255); SDL_RenderDrawPoint(R, x, y); }
+            float k = fminf(t / 1.2f, 1); int px = W - 330, py = 300;                      // orbiting planet (top-right)
+            if (ltex) { SDL_Rect lg = {px - 110, py - 110, 220, 220}; SDL_RenderCopy(R, ltex, NULL, &lg); } else rect(px - 50, py - 50, 100, 100, 255, 110, 60, 255);
+            for (int j = 0; j < 80; j++) { float a = t * 1.3f - j * 0.05f; SDL_SetRenderDrawColor(R, 255, 120, 40, (Uint8)(230 - j * 2.8f)); SDL_Rect q = {px + (int)(cosf(a) * 200 * k) - 3, py + (int)(sinf(a) * 70 * k) - 3, 6, 6}; SDL_RenderFillRect(R, &q); }
+            int ua = (int)(255 * fminf(t / 0.8f, 1)); int pu = 200 + (int)(55 * sinf(t * 2));
+            text(100, 70, 7, 255, pu - 120, 60, ua, "CORSA HUB"); text(104, 190, 2, 235, 190, 170, ua, "Assetto Corsa mod loader for GoldHEN"); text(104, 235, 2, 255, 160, 80, ua, "by zokii");
+            if (installing) {
+              rect(300, 420, 1320, 260, 40, 18, 20, 230); text(340, 450, 3, 255, 255, 255, 255, "Installing...");
+              char b[120]; snprintf(b, 120, "%d files  %s", copied, cur); text(340, 530, 2, 255, 200, 170, 255, b);
+              rect(340, 610, 1240, 30, 30, 12, 12, 255); sw = fmodf(t * 700, 1240); rect(340 + (int)sw / 2, 610, 620, 30, 255, 110, 40, 255);
+            } else if (scr == MENU) {
+              const char *it[2] = {"Information", "Install Corsa Hub"};
+              for (int i = 0; i < 2; i++) { float e = fminf(fmaxf((t - 0.6f - i * 0.2f) / 0.5f, 0), 1); e = 1 - (1 - e) * (1 - e) * (1 - e); int y = 400 + i * 150, x = 200 - (int)((1 - e) * 300), s = i == sel;
+                int g = s ? 20 + (int)(15 * sinf(t * 5)) : 0; rect(x - g, y - g, 900 + 2 * g, 110 + 2 * g, 255, 90, 30, s ? 90 : 0); rect(x, y, 900, 110, s ? 190 : 28, s ? 40 : 18, s ? 30 : 20, (int)(230 * e));
+                if (s) rect(x, y, 10, 110, 255, 255, 255, 255); text(x + 50, y + 32, 3, 255, 255, 255, (int)(255 * e), it[i]); }
+              text(200, H - 100, 2, 235, 190, 170, 255, "Up/Down select   X confirm   O exit");
+            } else if (scr == INFO) {
+              const char *L[] = {"Corsa Hub loads mods for Assetto Corsa on a jailbroken PS4 (GoldHEN).", "Install Corsa Hub: copies corsahub.prx to GoldHEN plugins,",
+                          "copies mods to /data/GoldHEN/plugins/AssettoCorsa/ .", "Cars: put files in AssettoCorsa/cars/<car>/ with the same paths as the game.",
+                          "Tracks: put files in AssettoCorsa/tracks/<track>/ the same way.",
+                          "Replaces game files only. Offline/single-player use. Not affiliated with Kunos.", "Press O to go back."};
+              for (int i = 0; i < 7; i++) text(200, 330 + i * 70, 2, 255, 225, 210, 255, L[i]);
+            } else { rect(200, 420, 1500, 200, 40, 18, 20, 230); text(240, 470, 2, 255, 255, 255, 255, status); text(240, 560, 2, 235, 190, 170, 255, "Press O to go back."); }
+            SDL_RenderPresent(R); }
+          static void tick(const char *n) { copied++; snprintf(cur, 80, "%s", n); SDL_PumpEvents(); draw(); }
+          static void mkdirs(const char *p) { char b[512]; snprintf(b, 512, "%s", p); for (char *q = b + 1; *q; q++) if (*q == '/') { *q = 0; mkdir(b, 0777); *q = '/'; } mkdir(b, 0777); }
+          static int cp(const char *s, const char *d) { static char buf[65536]; FILE *a = fopen(s, "rb"); if (!a) return -1; FILE *b = fopen(d, "wb"); if (!b) { fclose(a); return -1; }
+            size_t n; while ((n = fread(buf, 1, sizeof buf, a)) > 0) fwrite(buf, 1, n, b); fclose(a); fclose(b); return 0; }
+          static int tree(const char *s, const char *d) { mkdirs(d); DIR *dp = opendir(s); if (!dp) return 0; struct dirent *e; int n = 0;
+            while ((e = readdir(dp))) { if (e->d_name[0] == '.') continue; char a[512], b[512]; snprintf(a, 512, "%s/%s", s, e->d_name); snprintf(b, 512, "%s/%s", d, e->d_name);
+              struct stat st; if (stat(a, &st)) continue; if (S_ISDIR(st.st_mode)) n += tree(a, b); else if (!cp(a, b)) { n++; tick(e->d_name); } } closedir(dp); return n; }
+          static void reg_plugin(void) { static char b[16384], o[20000]; int n = 0; FILE *f = fopen("/data/GoldHEN/plugins.ini", "rb"); if (f) { n = fread(b, 1, sizeof b - 1, f); fclose(f); } b[n] = 0;
+            if (strstr(b, "corsahub.prx")) return; const char *L = "/data/GoldHEN/plugins/corsahub.prx\n"; char *h = strstr(b, "[default]");
+            if (h) { char *e = strchr(h, '\n'); int k = e ? (int)(e - b) + 1 : n; snprintf(o, sizeof o, "%.*s%s%s%s", k, b, e ? "" : "\n", L, b + k); } else snprintf(o, sizeof o, "%s[default]\n%s", b, L);
+            f = fopen("/data/GoldHEN/plugins.ini", "wb"); if (f) { fwrite(o, 1, strlen(o), f); fclose(f); } }
+          static void do_install(void) {
+            FILE *t = fopen("/app0/payload/corsahub.prx", "rb"); if (!t) { snprintf(status, 200, "ERROR: corsahub.prx is missing from this PKG (plugin build failed)."); return; } fclose(t);
+            mkdirs("/data/GoldHEN/plugins"); tick("corsahub.prx");
+            if (cp("/app0/payload/corsahub.prx", "/data/GoldHEN/plugins/corsahub.prx")) { snprintf(status, 200, "ERROR: cannot write /data/GoldHEN/plugins"); return; }
+            reg_plugin();
+            mkdirs("/data/GoldHEN/plugins/AssettoCorsa/cars"); mkdirs("/data/GoldHEN/plugins/AssettoCorsa/tracks");
+            int n = tree("/app0/mods", "/data/GoldHEN/plugins/AssettoCorsa");
+            FILE *c = fopen("/data/GoldHEN/plugins/AssettoCorsa/config.ini", "rb");
+            if (c) fclose(c); else { c = fopen("/data/GoldHEN/plugins/AssettoCorsa/config.ini", "wb");
+              if (c) { fputs("; Corsa Hub config (Assetto Corsa PS4)\nEnableModRedirection=1\nCustomModPath=/data/GoldHEN/plugins/AssettoCorsa/\nHookStat=1\n; ForceEnable=1   ; use if the game is not auto-detected\n", c); fclose(c); } }
+            snprintf(status, 200, "DONE: plugin installed, %d mod files copied. Restart Assetto Corsa.", n); }
+          int main(void) {
+            SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_JOYSTICK); SDL_Window *w = SDL_CreateWindow("Corsa Hub", 0, 0, W, H, 0);
+            R = SDL_CreateRenderer(w, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC); SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND); SDL_JoystickOpen(0);
+            font_init(); logo_init(); SDL_AudioSpec sp; const char *f[2] = {"/app0/assets/startup.wav", "/app0/assets/select.wav"};
+            for (int i = 0; i < 2; i++) SDL_LoadWAV(f[i], &sp, &wv[i], &wl[i]); sfx = SDL_OpenAudioDevice(NULL, 0, &sp, NULL, 0); if (sfx) SDL_PauseAudioDevice(sfx, 0);
+            t0 = SDL_GetTicks() / 1000.0f; snd(0); SDL_Event e;
+            while (run) {
+              while (SDL_PollEvent(&e)) {
+                if (e.type == SDL_JOYHATMOTION && scr == MENU) { if (e.jhat.value & (SDL_HAT_UP | SDL_HAT_DOWN)) { sel = 1 - sel; snd(1); } }
+                if (e.type == SDL_JOYBUTTONDOWN) { snd(1);
+                  if (e.jbutton.button == BTN_O) { if (scr == MENU) run = 0; else scr = MENU; }
+                  if (e.jbutton.button == BTN_X && scr == MENU) { if (sel == 0) scr = INFO; else { installing = 1; copied = 0; draw(); do_install(); installing = 0; scr = DONE; } } } }
+              draw(); }
+            SDL_Quit(); return 0; }
+          CORSA_EOF
+          cat > app/Makefile <<'CORSA_EOF'
+          # Needs OO_PS4_TOOLCHAIN (OpenOrbis). Match flags to the toolchain's SDL2 sample if linking differs.
+          SERVER_IP ?= 127.0.0.1
+          CFLAGS = --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c -isysroot $(OO_PS4_TOOLCHAIN) \
+           -isystem $(OO_PS4_TOOLCHAIN)/include -isystem $(OO_PS4_TOOLCHAIN)/include/SDL2 -DSERVER_IP='"$(SERVER_IP)"'
+          LDFLAGS = -m elf_x86_64 -pie --script $(OO_PS4_TOOLCHAIN)/link.x --eh-frame-hdr -L$(OO_PS4_TOOLCHAIN)/lib \
+           $(OO_PS4_TOOLCHAIN)/lib/crt1.o -lc -lkernel -lSDL2 -lSceVideoOut -lSceAudioOut -lSceUserService -lScePad -lSceSysmodule
+          all:
+          	mkdir -p build
+          	clang $(CFLAGS) -o build/main.o src/main.c
+          	ld.lld $(LDFLAGS) build/main.o -o build/helix.elf
+          	$(OO_PS4_TOOLCHAIN)/bin/linux/create-fself -in=build/helix.elf -out=build/helix.oelf --eboot build/eboot.bin --paid 0x3800000000000011
+          CORSA_EOF
+          cat > plugin/main.c <<'CORSA_EOF'
+          // Corsa Hub GoldHEN plugin: file redirection for Assetto Corsa (PS4) mods.
+          // Rule:  /app0/content/{cars,tracks}/<rest>  ->  <CustomModPath>/{cars,tracks}/<rest>
+          // Only an EXISTING REGULAR file is ever redirected, only for read-only opens, and never
+          // for paths containing "..", so a missing mod can never break the game.
+          // Built on the OFFICIAL GoldHEN_Plugins_SDK HOOK macros: no manual "stolen byte" offsets
+          // are needed (the SDK's hook engine already handles the low-level patching).
+          #include <orbis/libkernel.h>
+          #include <string.h>
+          #include <stdio.h>
+          #include "plugin_common.h"
+
+          #ifndef attr_public
+          #define attr_public __attribute__((visibility("default")))
+          #endif
+          #ifndef attr_module_hidden
+          #define attr_module_hidden __attribute__((weak)) __attribute__((visibility("hidden")))
+          #endif
+          attr_public const char *g_pluginName = "corsahub";
+          attr_public const char *g_pluginDesc = "Corsa Hub - Assetto Corsa mod loader";
+          attr_public const char *g_pluginAuth = "zokii";
+          attr_public uint32_t g_pluginVersion = 0x00000100;
+          // entry points the SDK's crtprx.c (_init/_fini) links against - required by every GoldHEN plugin
+          attr_module_hidden int32_t module_start(size_t argc, const void *args) { (void)argc; (void)args; return 0; }
+          attr_module_hidden int32_t module_stop(size_t argc, const void *args) { (void)argc; (void)args; return 0; }
+
+          #define CONFIG_PATH  "/data/GoldHEN/plugins/AssettoCorsa/config.ini"
+          #define DEFAULT_ROOT "/data/GoldHEN/plugins/AssettoCorsa/"
+
+          static char g_root[256] = DEFAULT_ROOT;
+          static int g_enable = 1, g_force = 0, g_hook_stat = 1;
+          static char g_buf[8192];
+
+          static const char *k_src[2] = { "/app0/content/cars/", "/app0/content/tracks/" };
+          static const char *k_sub[2] = { "cars/", "tracks/" };
+
+          static void cfg_apply(const char *k, const char *v) {
+            if (!strcmp(k, "EnableModRedirection")) g_enable = (v[0] == '1');
+            else if (!strcmp(k, "ForceEnable")) g_force = (v[0] == '1');
+            else if (!strcmp(k, "HookStat")) g_hook_stat = (v[0] == '1');
+            else if (!strcmp(k, "CustomModPath") && v[0] == '/') {
+              snprintf(g_root, 250, "%s", v);
+              size_t n = strlen(g_root);
+              if (g_root[n - 1] != '/') { g_root[n] = '/'; g_root[n + 1] = 0; }
+            }
+          }
+
+          static void load_config(void) {
+            int fd = sceKernelOpen(CONFIG_PATH, 0, 0);
+            if (fd < 0) return;                       // no config -> built-in defaults
+            int total = 0, n;
+            while ((n = sceKernelRead(fd, g_buf + total, sizeof(g_buf) - 1 - total)) > 0) { total += n; if (total >= (int)sizeof(g_buf) - 1) break; }
+            sceKernelClose(fd); g_buf[total] = 0;
+            char *line = g_buf;
+            while (line && *line) {
+              char *nl = strchr(line, '\n'); if (nl) *nl = 0;
+              char *p = line; while (*p == ' ' || *p == '\t') p++;
+              if (*p && *p != ';' && *p != '#') {
+                char *eq = strchr(p, '=');
+                if (eq) {
+                  char *k = p, *v = eq + 1, *ke = eq;
+                  *eq = 0;
+                  while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) { ke--; *ke = 0; }
+                  while (*v == ' ' || *v == '\t') v++;
+                  char *ve = v; while (*ve && *ve != '\r' && *ve != ';') ve++;
+                  while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+                  *ve = 0;
+                  cfg_apply(k, v);
+                }
+              }
+              line = nl ? nl + 1 : 0;
+            }
+          }
+
+          static int has_dotdot(const char *s) {
+            for (const char *p = s; *p; p++) {
+              int seg = (p == s) || (*(p - 1) == '/');
+              if (seg && p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) return 1;
+            }
+            return 0;
+          }
+
+          // returns 1 and fills `out` when `path` must be served from the mod folder
+          static int resolve(const char *path, char *out, size_t outsz) {
+            if (!path) return 0;
+            for (int i = 0; i < 2; i++) {
+              size_t pl = strlen(k_src[i]);
+              if (strncmp(path, k_src[i], pl) != 0) continue;
+              const char *rest = path + pl;
+              if (*rest == 0 || has_dotdot(rest)) return 0;
+              int n = snprintf(out, outsz, "%s%s%s", g_root, k_sub[i], rest);
+              if (n <= 0 || (size_t)n >= outsz) return 0;
+              OrbisKernelStat st; memset(&st, 0, sizeof st);
+              if (sceKernelStat(out, &st) != 0) return 0;
+              return (st.st_mode & 0170000) == 0100000; // S_IFREG
+            }
+            return 0;
+          }
+
+          HOOK_INIT(sceKernelOpen);
+          static int sceKernelOpen_hook(const char *path, int flags, int mode) {
+            char redirected[1024];
+            if ((flags & 0x3) == 0 /* O_RDONLY */ && resolve(path, redirected, sizeof redirected))
+              return HOOK_CONTINUE(sceKernelOpen, int (*)(const char *, int, int), redirected, flags, mode);
+            return HOOK_CONTINUE(sceKernelOpen, int (*)(const char *, int, int), path, flags, mode);
+          }
+
+          HOOK_INIT(sceKernelStat);
+          static int sceKernelStat_hook(const char *path, OrbisKernelStat *sb) {
+            char redirected[1024];
+            if (resolve(path, redirected, sizeof redirected))
+              return HOOK_CONTINUE(sceKernelStat, int (*)(const char *, OrbisKernelStat *), redirected, sb);
+            return HOOK_CONTINUE(sceKernelStat, int (*)(const char *, OrbisKernelStat *), path, sb);
+          }
+
+          attr_public int32_t plugin_load(int32_t argc, const char **argv) { (void)argc; (void)argv;
+            load_config();
+            if (!g_enable) return 0;
+            // Only hook inside Assetto Corsa (safe to keep the plugin under [default] in plugins.ini)
+            OrbisKernelStat st; memset(&st, 0, sizeof st);
+            int is_ac = (sceKernelStat("/app0/content/cars", &st) == 0);
+            if (!is_ac && !g_force) return 0;
+            NotifyStatic(TEX_ICON_SYSTEM, "Corsa Hub loaded successfully by\nzokii :)");
+            HOOK(sceKernelOpen);
+            if (g_hook_stat) { HOOK(sceKernelStat); }
+            return 0; }
+          attr_public int32_t plugin_unload(int32_t argc, const char **argv) { (void)argc; (void)argv; return 0; }
+          CORSA_EOF
+          cat > tools/gen_font.py <<'CORSA_EOF'
+          # Generates src/font.h: 128x96 alpha atlas, 16x6 glyphs of 8x16 (ASCII 32..127)
+          from PIL import Image, ImageDraw, ImageFont
+          import os, sys
+          out = sys.argv[1] if len(sys.argv) > 1 else "src/font.h"
+          f = None
+          for p in ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf"]:
+              if os.path.exists(p): f = ImageFont.truetype(p, 13); break
+          if f is None:
+              try: f = ImageFont.load_default(size=13)
+              except TypeError: f = ImageFont.load_default()
+          im = Image.new("L", (128, 96), 0); d = ImageDraw.Draw(im)
+          for i in range(96):
+              d.text(((i % 16) * 8 + 0, (i // 16) * 16 + 1), chr(32 + i), font=f, fill=255)
+          px = list(im.getdata())
+          with open(out, "w") as o:
+              o.write("#define FONT_W 128\n#define FONT_H 96\nstatic const unsigned char FONT[]={")
+              o.write(",".join(str(v) for v in px)); o.write("};\n")
+          CORSA_EOF
+          cat > tools/make_sfo.py <<'CORSA_EOF'
+          # Writes a PS4 param.sfo (PSF). usage: make_sfo.py out [TITLE] [TITLE_ID] [CONTENT_ID]
+          import struct, sys
+          out = sys.argv[1]; title = sys.argv[2] if len(sys.argv) > 2 else "Helix"
+          tid = sys.argv[3] if len(sys.argv) > 3 else "HLIX00001"
+          cid = sys.argv[4] if len(sys.argv) > 4 else "IV0000-HLIX00001_00-HELIX00000000000"
+          E = {  # key: (fmt, value, max_len)
+           "APP_TYPE": ("i", 0, 4), "APP_VER": ("s", "01.00", 8), "ATTRIBUTE": ("i", 0, 4),
+           "CATEGORY": ("s", "gd", 4), "CONTENT_ID": ("s", cid, 48), "DOWNLOAD_DATA_SIZE": ("i", 0, 4),
+           "FORMAT": ("s", "obs", 4), "PARENTAL_LEVEL": ("i", 1, 4), "REMOTE_PLAY_KEY_ASSIGN": ("i", 0, 4),
+           "SYSTEM_VER": ("i", 0, 4), "TITLE": ("s", title, 128), "TITLE_ID": ("s", tid, 12), "VERSION": ("s", "01.00", 8)}
+          keys = sorted(E); kt = b""; dt = b""; idx = b""
+          for k in keys:
+              t, v, m = E[k]; ko = len(kt); kt += k.encode() + b"\0"
+              if t == "i": raw, fmt, ln = struct.pack("<I", v), 0x0404, 4
+              else: b = v.encode() + b"\0"; raw, fmt, ln = b.ljust(m, b"\0"), 0x0204, len(b)
+              idx += struct.pack("<HHIII", ko, fmt, ln, m, len(dt)); dt += raw
+          while len(kt) % 4: kt += b"\0"
+          ko = 20 + 16 * len(keys); do = ko + len(kt)
+          open(out, "wb").write(b"\0PSF" + struct.pack("<IIII", 0x101, ko, do, len(keys)) + idx + kt + dt)
+          CORSA_EOF
+          cat > tools/gen_assets.py <<'CORSA_EOF'
+          # Generates icon0.png (512x512), pic1.png (1920x1080) and the wav sounds into assets/  (Corsa Hub theme)
+          from PIL import Image, ImageDraw, ImageFilter, ImageFont
+          import math, wave, struct, random, os
+          os.makedirs("assets", exist_ok=True)
+          FONTS = ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+                   "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"]
+          def font(sz):
+              for p in FONTS:
+                  if os.path.exists(p): return ImageFont.truetype(p, int(sz))
+              try: return ImageFont.load_default(size=int(sz))
+              except TypeError: return ImageFont.load_default()
+          def lerp(a, b, t): return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+          def gauge_color(f):
+              return lerp((255, 214, 64), (255, 120, 30), f / 0.5) if f < 0.5 else lerp((255, 120, 30), (235, 28, 36), (f - 0.5) / 0.5)
+          def icon(S):
+              base = Image.new("RGBA", (S, S), (10, 4, 6, 255)); d = ImageDraw.Draw(base)
+              for r in range(int(S * 0.75), 0, -3):
+                  k = (S * 0.75 - r) / (S * 0.75)
+                  d.ellipse((S / 2 - r, S * 0.46 - r, S / 2 + r, S * 0.46 + r), fill=(int(12 + 105 * k), int(5 + 18 * k), int(8 + 14 * k)))
+              # checkered band on top
+              n = 16; sq = S / n
+              for row in range(2):
+                  for i in range(n):
+                      c = (245, 245, 245, 255) if (i + row) % 2 == 0 else (14, 14, 16, 255)
+                      d.rectangle((i * sq, row * sq, (i + 1) * sq, (row + 1) * sq), fill=c)
+              cx, cy, R = S / 2, S * 0.47, S * 0.30
+              w = max(6, int(S * 0.055)); box = (cx - R, cy - R, cx + R, cy + R)
+              d.arc(box, 135, 45, fill=(42, 30, 32, 255), width=w)
+              glow = Image.new("RGBA", (S, S), (0, 0, 0, 0)); gd = ImageDraw.Draw(glow)
+              sweep = 270 * 0.78
+              a = 0.0
+              while a < sweep:
+                  col = gauge_color(a / 270.0)
+                  d.arc(box, 135 + a, 135 + a + 4, fill=col + (255,), width=w)
+                  gd.arc(box, 135 + a, 135 + a + 4, fill=col + (255,), width=w + 4)
+                  a += 3.0
+              base = Image.alpha_composite(base, glow.filter(ImageFilter.GaussianBlur(S / 45)))
+              d = ImageDraw.Draw(base)
+              for i in range(11):
+                  ang = math.radians(135 + 270 * i / 10)
+                  r1, r2 = R * 0.70, R * (0.82 if i % 5 else 0.86)
+                  d.line((cx + r1 * math.cos(ang), cy + r1 * math.sin(ang), cx + r2 * math.cos(ang), cy + r2 * math.sin(ang)), fill=(235, 235, 240, 255), width=max(2, int(S * 0.008)))
+              ang = math.radians(135 + 270 * 0.72)
+              d.line((cx, cy, cx + R * 0.74 * math.cos(ang), cy + R * 0.74 * math.sin(ang)), fill=(255, 255, 255, 255), width=max(4, int(S * 0.016)))
+              d.ellipse((cx - S * 0.035, cy - S * 0.035, cx + S * 0.035, cy + S * 0.035), fill=(255, 120, 30, 255))
+              f0 = font(S * 0.095); t0 = "AC"; w0 = d.textlength(t0, font=f0)
+              d.text((cx - w0 / 2, cy + R * 0.22), t0, font=f0, fill=(255, 235, 220, 255))
+              f = font(S * 0.135); t = "CORSA HUB"; w1 = d.textlength(t, font=f)
+              x, y = (S - w1) / 2, S * 0.76
+              sh = Image.new("RGBA", (S, S), (0, 0, 0, 0)); ImageDraw.Draw(sh).text((x, y), t, font=f, fill=(255, 90, 30, 255))
+              base = Image.alpha_composite(base, sh.filter(ImageFilter.GaussianBlur(S / 55)))
+              d = ImageDraw.Draw(base); d.text((x, y), t, font=f, fill=(255, 255, 255, 255))
+              f2 = font(S * 0.052); t2 = "by zokii"; w2 = d.textlength(t2, font=f2)
+              d.text(((S - w2) / 2, S * 0.915), t2, font=f2, fill=(255, 170, 110, 255))
+              return base
+          big = icon(1024).resize((512, 512), Image.LANCZOS).convert("RGB"); big.save("assets/icon0.png")
+          W, H = 1920, 1080
+          bg = Image.new("RGBA", (W, H), (8, 3, 5, 255))
+          for (cx, cy, r, col) in [(420, 340, 720, (150, 30, 20)), (1500, 800, 760, (120, 50, 10)), (1100, 120, 520, (90, 10, 30))]:
+              g = Image.new("RGBA", (W, H), (0, 0, 0, 0)); ImageDraw.Draw(g).ellipse((cx - r, cy - r, cx + r, cy + r), fill=col + (110,))
+              bg = Image.alpha_composite(bg, g.filter(ImageFilter.GaussianBlur(230)))
+          random.seed(5)
+          streaks = Image.new("RGBA", (W, H), (0, 0, 0, 0)); sd = ImageDraw.Draw(streaks)
+          for _ in range(70):
+              y = random.randrange(H); x = random.randrange(-200, W); L = random.randrange(250, 900); v = random.randrange(40, 120)
+              sd.line((x, y, x + L, y), fill=(255, 120 + random.randrange(80), 60, v), width=random.choice([1, 2, 3]))
+          bg = Image.alpha_composite(bg, streaks.filter(ImageFilter.GaussianBlur(1.2)))
+          td = ImageDraw.Draw(bg)
+          sq = 40
+          for i in range(W // sq + 1):
+              for row in range(2):
+                  td.rectangle((i * sq, H - (row + 1) * sq, (i + 1) * sq, H - row * sq), fill=(245, 245, 245, 255) if (i + row) % 2 == 0 else (14, 14, 16, 255))
+          ic = icon(560); rm = Image.new("L", (2240, 2240), 0); ImageDraw.Draw(rm).rounded_rectangle((0, 0, 2239, 2239), radius=440, fill=255)
+          ic.putalpha(rm.resize((560, 560), Image.LANCZOS)); bg.alpha_composite(ic, (1380 - 280, 430 - 280))
+          td = ImageDraw.Draw(bg)
+          td.text((120, 640), "CORSA HUB", font=font(170), fill=(255, 255, 255, 255))
+          td.text((128, 850), "Assetto Corsa mod loader for GoldHEN  -  by zokii", font=font(44), fill=(255, 175, 120, 255))
+          bg.convert("RGB").save("assets/pic1.png")
+          def tone(fn, notes, vol=0.4):
+              w = wave.open(fn, "w"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(44100)
+              for f, t in notes:
+                  n = int(44100 * t)
+                  for i in range(n):
+                      e = min(1, i / 800) * min(1, (n - i) / 2000)
+                      w.writeframes(struct.pack("<h", int(32767 * vol * e * math.sin(2 * math.pi * f * i / 44100))))
+              w.close()
+          tone("assets/startup.wav", [(196, .12), (262, .12), (330, .12), (392, .12), (523, .45)])
+          tone("assets/select.wav", [(660, .05)])
+          CORSA_EOF
+          cat > tools/gen_logo.py <<'CORSA_EOF'
+          # Generates src/logo.h: 160x160 RGBA (rounded corners) taken from assets/icon0.png, used in the app UI
+          from PIL import Image, ImageDraw
+          import sys
+          out = sys.argv[1] if len(sys.argv) > 1 else "src/logo.h"
+          N = 160
+          im = Image.open("assets/icon0.png").convert("RGBA").resize((N, N), Image.LANCZOS)
+          m = Image.new("L", (N * 4, N * 4), 0); ImageDraw.Draw(m).rounded_rectangle((0, 0, N * 4 - 1, N * 4 - 1), radius=N * 4 // 5 // 2, fill=255)
+          im.putalpha(m.resize((N, N), Image.LANCZOS))
+          with open(out, "w") as o:
+              o.write("#define LOGO_W %d\n#define LOGO_H %d\nstatic const unsigned char LOGO[]={" % (N, N))
+              o.write(",".join(str(v) for v in im.tobytes())); o.write("};\n")
+          CORSA_EOF
+          cat > docs/README.md <<'CORSA_EOF'
+          # Corsa Hub
+
+          Mod loader for **Assetto Corsa (PS4)** on a jailbroken console with GoldHEN.
+
+          1. Install the PKG (artifact `corsahub-pkg`) and open **Corsa Hub**.
+          2. Choose **Install Corsa Hub** - copies `corsahub.prx` to `/data/GoldHEN/plugins/`,
+             registers it in `/data/GoldHEN/plugins.ini` and creates `/data/GoldHEN/plugins/AssettoCorsa/`.
+          3. Put replacement files mirroring the game paths:
+             - `/app0/content/cars/<car>/...`    -> `/data/GoldHEN/plugins/AssettoCorsa/cars/<car>/...`
+             - `/app0/content/tracks/<track>/...` -> `/data/GoldHEN/plugins/AssettoCorsa/tracks/<track>/...`
+          4. Start the game. A notification confirms the plugin loaded.
+
+          Optional: put a `mods/` folder (with `cars/` and `tracks/`) in this repo before building and it is bundled
+          into the PKG and copied on install.
+
+          `config.ini` (in the AssettoCorsa folder): `EnableModRedirection`, `CustomModPath`, `HookStat`
+          (set 0 if the game misbehaves), `ForceEnable=1` (if the game is not auto-detected).
+          CORSA_EOF
+          cat > docs/MODS.md <<'CORSA_EOF'
+          # Limits
+          - Replaces whole files the game reads from /app0/content/cars and /app0/content/tracks with files
+            you provide at the same relative path and in the same format.
+          - It cannot add brand-new cars/tracks that the game would only discover by listing directories.
+          - Use offline only. Not affiliated with Kunos Simulazioni.
+          CORSA_EOF
+      - run: |
+          python3 -m pip install pillow
+          cd app && python3 ../tools/gen_assets.py && python3 ../tools/gen_font.py src/font.h && python3 ../tools/gen_logo.py src/logo.h
+      - uses: actions/upload-artifact@v4
+        with: { name: corsahub-src, path: ., retention-days: 14 }
+  plugin:
+    needs: generate
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: corsahub-src }
+      - name: Toolchain + GoldHEN SDK
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld llvm
+          URL=$(curl -sL https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest | jq -r '[.assets[].browser_download_url | select(endswith(".tar.gz"))][0] // empty')
+          [ -n "$URL" ] || URL=https://github.com/StevenMiller123/OpenOrbis-PS4-Toolchain/releases/latest/download/openorbis_toolchain.tar.gz
+          echo "Toolchain URL: $URL"
+          curl -fL -o oo.tar.gz "$URL"
+          mkdir -p oo && tar -xzf oo.tar.gz -C oo
+          GP4=$(find $PWD/oo -path '*bin/linux/create-gp4' | head -1)
+          [ -n "$GP4" ] || { echo "create-gp4 not found in toolchain"; find oo -maxdepth 3; exit 1; }
+          TC=$(dirname $(dirname $(dirname "$GP4")))
+          chmod -R +x "$TC/bin/linux"
+          echo "OO_PS4_TOOLCHAIN=$TC" >> $GITHUB_ENV
+          git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK goldhen-sdk
+          git clone --depth 1 --recurse-submodules https://github.com/GoldHEN/GoldHEN_Plugins_Repository plugins-repo
+          echo "GOLDHEN_SDK=$PWD/goldhen-sdk" >> $GITHUB_ENV
+      - name: Build PRX (official GoldHEN SDK)
+        run: |
+          export GOLDHEN_SDK="$PWD/goldhen-sdk"
+          make -C goldhen-sdk
+          echo "--- plugins-repo layout ---"; ls plugins-repo; find plugins-repo -name plugin_common.h
+          T=$(find plugins-repo -maxdepth 2 -type d -name 'plugin_template' | head -1)
+          [ -n "$T" ] || { echo "plugin_template folder not found"; exit 1; }
+          M=$(find "$T" -name main.c | head -1)
+          echo "template: $T  main: $M"
+          cp plugin/main.c "$M"
+          mkdir -p plugins-repo/bin/plugins/elf_final plugins-repo/bin/plugins/prx_final
+          make -C "$T"
+          P=$(find plugins-repo/bin -name '*.prx' | head -1)
+          [ -n "$P" ] || { echo "no .prx produced"; find plugins-repo/bin -type f | head -50; exit 1; }
+          echo "built: $P"; ls -l "$P"
+          cp "$P" corsahub.prx
+      - uses: actions/upload-artifact@v4
+        with: { name: corsahub-plugin, path: corsahub.prx }
+  app-pkg:
+    needs: [generate, plugin]
+    if: ${{ !cancelled() && needs.generate.result == 'success' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: repo }
+      - uses: actions/download-artifact@v4
+        with: { name: corsahub-src }
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { name: corsahub-plugin, path: plugin-out }
+      - name: Toolchain
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          URL=$(curl -sL https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest | jq -r '[.assets[].browser_download_url | select(endswith(".tar.gz"))][0] // empty')
+          [ -n "$URL" ] || URL=https://github.com/StevenMiller123/OpenOrbis-PS4-Toolchain/releases/latest/download/openorbis_toolchain.tar.gz
+          echo "Toolchain URL: $URL"
+          curl -fL -o oo.tar.gz "$URL"
+          mkdir -p oo && tar -xzf oo.tar.gz -C oo
+          GP4=$(find $PWD/oo -path '*bin/linux/create-gp4' | head -1)
+          [ -n "$GP4" ] || { echo "create-gp4 not found in toolchain"; find oo -maxdepth 3; exit 1; }
+          TC=$(dirname $(dirname $(dirname "$GP4")))
+          chmod -R +x "$TC/bin/linux"
+          echo "OO_PS4_TOOLCHAIN=$TC" >> $GITHUB_ENV
+      - name: Build eboot
+        run: make -C app
+      - name: Package PKG
+        run: |
+          cd app && mkdir -p pkg/sce_sys pkg/assets pkg/payload pkg/mods
+          python3 ../tools/make_sfo.py pkg/sce_sys/param.sfo "Corsa Hub" CORS00001 IV0000-CORS00001_00-CORSAHUB00000000
+          cp build/eboot.bin pkg/ && cp assets/startup.wav assets/select.wav pkg/assets/ && cp assets/icon0.png assets/pic1.png pkg/sce_sys/
+          cp ../plugin-out/corsahub.prx pkg/payload/corsahub.prx 2>/dev/null || echo "WARNING: no PRX built, Install will report it missing"
+          [ -d ../repo/mods ] && cp -r ../repo/mods/. pkg/mods/ || true
+          cp ../docs/MODS.md pkg/mods/README.txt
+          cd pkg && FILES=$(find . -type f ! -name '*.gp4' ! -name '.*' | sed 's|^\./||' | tr '\n' ' ')
+          "$OO_PS4_TOOLCHAIN"/bin/linux/create-gp4 -out corsahub.gp4 --content-id=IV0000-CORS00001_00-CORSAHUB00000000 --files "$FILES"
+          python3 - <<'PYEOF'
+          import xml.etree.ElementTree as ET
+          t = ET.parse("corsahub.gp4"); r = t.getroot(); rd = r.find("rootdir")
+          for f in r.find("files"):
+              node = rd
+              for part in f.get("targ_path").split("/")[:-1]:
+                  nxt = next((c for c in node.findall("dir") if c.get("targ_name") == part), None)
+                  if nxt is None: nxt = ET.SubElement(node, "dir", {"targ_name": part})
+                  node = nxt
+          t.write("corsahub.gp4", encoding="utf-8", xml_declaration=True)
+          PYEOF
+          echo "--- files ---"; echo "$FILES"; echo "--- gp4 ---"; cat corsahub.gp4
+          "$OO_PS4_TOOLCHAIN"/bin/linux/PkgTool.Core pkg_build corsahub.gp4 .
+      - uses: actions/upload-artifact@v4
+        with: { name: corsahub-pkg, path: app/pkg/*.pkg }
